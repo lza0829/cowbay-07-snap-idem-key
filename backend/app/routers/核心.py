@@ -1,8 +1,11 @@
-from fastapi import APIRouter, HTTPException
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
-from app.db import 连接
-from app.modules import 影卷栈
+from app.db import 连接, 预置目录
+from app.modules import 影卷栈, 快照幂等键
 
 api = APIRouter()
 
@@ -101,15 +104,111 @@ def 清台():
 
 class 快照体(BaseModel):
     卷号: str = "卷甲"
+    # 带请求键（如 SNAP-K1）即走「并键汇根」幂等路径；不带则保持主链演示打快照
+    请求键: str | None = None
 
 
 @api.post("/演示快照")
 def 打快照(body: 快照体):
     c = 连接()
     try:
+        if body.请求键 and body.请求键.strip():
+            return 快照幂等键.打键快照(c, body.卷号, body.请求键.strip())
         return 影卷栈.演示快照(c, body.卷号)
     except 影卷栈.影卷异常 as e:
         raise HTTPException(400, str(e)) from e
+    finally:
+        c.close()
+
+
+class 并键体(BaseModel):
+    卷号: str = "卷甲"
+    请求键: str
+
+
+@api.post("/合并打快照")
+def 合并打快照(body: 并键体):
+    """带请求键的幂等打快照：同键恒一，重放回吐首打同号。"""
+    c = 连接()
+    try:
+        return 快照幂等键.打键快照(c, body.卷号, body.请求键)
+    except 影卷栈.影卷异常 as e:
+        raise HTTPException(400, str(e)) from e
+    finally:
+        c.close()
+
+
+@api.get("/合并键")
+def 合并键列表(请求键: str | None = None):
+    c = 连接()
+    try:
+        if 请求键:
+            rows = c.execute(
+                "SELECT * FROM 合并键 WHERE 请求键=? ORDER BY 建时 ASC, 合并键号 ASC",
+                (请求键,),
+            ).fetchall()
+        else:
+            rows = c.execute("SELECT * FROM 合并键 ORDER BY 建时 ASC").fetchall()
+        return [行(r) for r in rows]
+    finally:
+        c.close()
+
+
+@api.get("/合并流水")
+def 合并流水列表(请求键: str = "SNAP-K1", 上限: int = 500):
+    """合并流水，默认按种子请求键 SNAP-K1 过滤。"""
+    c = 连接()
+    try:
+        rows = 快照幂等键.列流水(c, 请求键 or None, 上限)
+        return [行(r) for r in rows]
+    finally:
+        c.close()
+
+
+@api.get("/合并流水下载")
+def 合并流水下载(请求键: str = "SNAP-K1"):
+    """按请求键过滤的流水 CSV 样张下载（带 BOM，Excel 可直接打开）。"""
+    c = 连接()
+    try:
+        rows = 快照幂等键.列流水(c, 请求键, 10000)
+        csv_text = 快照幂等键.流水CSV(rows)
+        文件名 = f"合并流水_{请求键}.csv"
+        return Response(
+            content=csv_text.encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(文件名)}"},
+        )
+    finally:
+        c.close()
+
+
+@api.get("/合并核")
+def 合并核():
+    """并键汇根全量核证：每键恒一、邻键不串；违例即红。"""
+    c = 连接()
+    try:
+        return 快照幂等键.合并汇根核(c)
+    finally:
+        c.close()
+
+
+class 夹具体(BaseModel):
+    夹具: str = "snap_merge_hit"
+
+
+@api.post("/合并夹具")
+def 合并夹具载入(body: 夹具体):
+    """载入 snap_merge_*.json 夹具（hit/torn/半写/二根/交错/邻键）。"""
+    名 = body.夹具
+    p = Path(名)
+    if not p.is_absolute() and not p.exists():
+        基 = Path(预置目录)
+        p = 基 / (名 if 名.endswith(".json") else f"{名}.json")
+    c = 连接()
+    try:
+        return 快照幂等键.加载夹具(c, p)
+    except FileNotFoundError as e:
+        raise HTTPException(404, f"夹具不存在：{p}") from e
     finally:
         c.close()
 

@@ -1,5 +1,5 @@
 from app.db import 连接
-from app.modules import 影卷栈
+from app.modules import 影卷栈, 快照幂等键
 
 空桩说明 = {
     "快照半截回滚": "空桩待实装",
@@ -30,14 +30,23 @@ def 初始化库() -> None:
     c = 连接()
     try:
         影卷栈.初始化(c)
+        # 并键汇根：合并键表 + 合并流水表（含空桩实装 UPSERT）
+        快照幂等键.初始化(c)
         for 名, 说明 in 空桩说明.items():
             c.execute(
                 "INSERT OR IGNORE INTO 空桩(名,说明,态) VALUES(?,?,?)",
                 (名, 说明, "空"),
             )
+        # 空桩循环用 OR IGNORE 不覆盖已实装行；这里再钉一次本特性状态
+        c.execute(
+            "UPDATE 空桩 SET 态='实装', 说明=? WHERE 名='快照幂等键'",
+            ("同请求键汇一快照一根层（并键索引侧）",),
+        )
         if c.execute("SELECT COUNT(*) FROM 卷册").fetchone()[0] == 0:
             影卷栈.演示清台(c)
         else:
             c.commit()
+        # 拉起收口：库里若有半截合并键（层已落、键未记账），认领导同一根，禁第二快照
+        快照幂等键.拉起收敛(c)
     finally:
         c.close()
